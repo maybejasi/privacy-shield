@@ -16,6 +16,9 @@ privacy_shield.py —— 本地屏幕防窥工具（Windows，纯标准库，零
           不限时。热键保密性即"钥匙"。真正的解锁只能发生在你这一端。
   临时解锁 —— 锁定态长按空格满 temp_hold_seconds(默认2s)即临时解锁，
           30 分钟(temp_relock_minutes)后自动重锁；不会把永久热键透露给借用者。
+          【一次性】临时跳过只能成功解锁一次：解锁即写 temp_consumed.flag 标记，
+          此后长按空格不再生效（防借用者反复白嫖）。重新启用只能由本机/远程
+          执行 --reset-temp 清除标记，即真正解锁只能发生在你这端。
   锁定 —— daemon 模式开机即锁 + 本机物理空闲达到阈值自动进防窥。
   健壮性 —— 用 GetTickCount64 做空闲判定（>数十天不回绕）；WM_DISPLAYCHANGE
           分辨率变化自动重铺满；pythonw 下 stdio 为空不崩溃。
@@ -33,6 +36,7 @@ from ctypes import wintypes
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
+STATE_PATH = os.path.join(APP_DIR, "temp_consumed.flag")   # 一次性临时解锁已消耗标记
 
 user32 = ctypes.windll.user32
 gdi32 = ctypes.windll.gdi32
@@ -152,6 +156,28 @@ def _hex_to_colorref(hexstr):
     v = int(hexstr.lstrip("#"), 16)
     r, g, b = (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF
     return r | (g << 8) | (b << 16)
+
+
+# ---- 一次性临时解锁状态 ------------------------------------------------
+# 临时解锁成功过一次即写标记文件永久关闭该通道（防借用者反复偷用）。
+# 只有你本机/通过 Trae 远程执行 --reset-temp 清除标记后才重新可用。
+def temp_consumed():
+    return os.path.exists(STATE_PATH)
+
+
+def mark_temp_consumed():
+    try:
+        with open(STATE_PATH, "w", encoding="utf-8") as f:
+            f.write("consumed")
+    except Exception:
+        pass
+
+
+def clear_temp_consumed():
+    try:
+        os.remove(STATE_PATH)
+    except OSError:
+        pass
 
 
 # ---- Windows 结构 ---------------------------------------------------------
@@ -313,10 +339,12 @@ def _show_shield(hwnd):
 
 
 def _unlock(hwnd, temp=False):
-    """解除灰屏。temp=True 表示临时口令解锁（30 分钟后自动重锁），否则为永久解锁。"""
+    """解除灰屏。temp=True 表示临时解锁（30 分钟后自动重锁，且仅能用一次）。"""
     S.locked = False
     S.last_unlock = time.time()
     S.temp_until = (time.time() + CFG["temp_relock_minutes"] * 60) if temp else None
+    if temp:
+        mark_temp_consumed()   # 一次性临时解锁：用掉即关闭该通道
     user32.ShowWindow(hwnd, SW_HIDE)
     _restore_arrow_cursor()   # 恢复系统箭头光标
 
@@ -338,11 +366,12 @@ def _wnd_proc(hwnd, msg, wparam, lparam):
             # 每秒把灰窗重新压到最上，抵御 Alt+Tab 等切换把焦点抢走
             user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0,
                                 SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE)
-            # 长按空格满额 → 临时解锁(30 分钟自动重锁)
+            # 长按空格满额 → 临时解锁(30 分钟自动重锁)。一次性：已消费则不再生效
             if (S.space_down
                     and time.time() - S.space_down_at >= CFG["temp_hold_seconds"]):
                 S.space_down = False
-                _unlock(hwnd, temp=True)
+                if not temp_consumed():
+                    _unlock(hwnd, temp=True)
                 return 0
         else:
             # 临时解锁到期 → 自动重新锁定
@@ -360,9 +389,6 @@ def _wnd_proc(hwnd, msg, wparam, lparam):
         return 0
     if msg == WM_HOTKEY and wparam == HOTKEY_ID:
         _unlock(hwnd, temp=False)   # 永久热键 Ctrl+Alt+S：一下解除，不限时
-        return 0
-    if msg == WM_HOTKEY and wparam == TEMP_HOTKEY_ID:
-        _unlock(hwnd, temp=True)    # 临时热键 Ctrl+Alt+T：临时解锁，30 分钟自动重锁
         return 0
     if msg == WM_PAINT:
         return _on_wm_paint(hwnd)
@@ -442,8 +468,14 @@ def main():
         print("显示器已关闭（任意键/鼠标点亮）。")
     elif arg == "--config":
         print(f"配置文件：{CONFIG_PATH}")
+        print(f"状态文件：{STATE_PATH}")
         print(f"热键解锁：{cfg['unlock_hotkey']}   空闲锁定：{cfg['idle_minutes']} 分钟    "
               f"自动关屏：{cfg['auto_monitor_off']}")
+        print(f"临时解锁：{'已消耗（需 --reset-temp 恢复）' if temp_consumed() else '可用（一次）'}")
+    elif arg == "--reset-temp":
+        clear_temp_consumed()
+        print("临时解锁额度已重置：可用一次（长按空格2秒解锁）。")
+        print("本命令只有你能执行——你在本机或通过 Trae 远程运行时授权它。")
     elif arg == "--lock":
         print(f"已锁定灰屏。按 {HOTKEY_LABEL} 解除；Ctrl+C 退出。")
         run(cfg, lock_now=True)

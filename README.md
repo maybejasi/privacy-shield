@@ -17,7 +17,8 @@ A **zero-dependency, no-UI screen privacy cover** for Windows. Keep your machine
 - **Lock on startup** option (`lock_on_startup`)
 - **Idle auto-lock**: enters cover after N minutes without local physical input (remote/remote-desktop input does NOT reset the local timer — exactly what you want)
 - **Resolution / display change** → cover automatically re-lays across the primary screen
-- **Windows lock / shutdown safe**: uses `GetTickCount64` (no ~49.7-day wrap-around), `Ctrl+C` always exits. The only file written at runtime is the one-shot state marker `temp_consumed.flag` (remove via `--reset-temp`); nothing else is written, so unclean shutdowns are harmless
+- **Windows lock / shutdown safe**: uses `GetTickCount64` (no ~49.7-day wrap-around), `Ctrl+C` always exits. At runtime the daemon writes only a troubleshooting log (`runtime.log`) and its own `privacy_shield.pid`; the one-shot borrow state is the `temp_consumed.flag` marker (clear via `--reset-temp`). Nothing sensitive is written, so unclean shutdowns are harmless.
+- **Self-healing watchdog**: an optional `privacy_shield_watcher.py` keeps the daemon alive — every 30 s it checks the daemon's pid, and if it has died (crash / manual stop / system kill) it respawns it automatically. In the included implementation, the `Run`-on-login auto-start only fires once at login, so without a watchdog a background daemon silently disappears and never comes back. (Details below.)
 
 ## Requirements
 
@@ -33,6 +34,9 @@ python privacy_shield.py --lock     # cover immediately
 python privacy_shield.py --off      # physically turn the monitor off (one-shot)
 python privacy_shield.py --config   # print current config (incl. temp-unlock state)
 python privacy_shield.py --reset-temp   # re-enable the one-shot temporary unlock (only you)
+
+# keep the daemon alive (recommended for a resident setup):
+python privacy_shield_watcher.py          # watchdog: respawns the daemon if it dies
 ```
 
 ### Locking / unlocking
@@ -60,6 +64,21 @@ Copy `config.example.json` to `config.json` next to the script (optional — def
 | `temp_hold_seconds` | `2` | Hold Space this long to temporarily unlock (one-shot) |
 | `temp_relock_minutes` | `30` | Minutes before a temporary unlock re-locks |
 | state file `temp_consumed.flag` | — | Whether the one-shot temporary unlock has been spent; clear it via `--reset-temp` to re-enable |
+
+## Keeping the daemon alive (watchdog)
+
+`privacy_shield.py` in daemon mode stays resident — but if it ever exits (crash, manual `Ctrl+C`, process killed), nothing brings it back on its own. `privacy_shield_watcher.py` is a small companion that fixes exactly that:
+
+- **Polls every 30 s** and reads the daemon's `privacy_shield.pid`.
+- **If the daemon is gone**, it respawns `privacy_shield.py` automatically.
+- **Single-instance**: the daemon claims ownership via its pid file, so a watchdog respawn and a manual start never double up two covers.
+- **Traceable**: both write timestamped logs in the script directory — the daemon's `runtime.log` (start / cover / unlock / exit events) and the watchdog's own `watcher.log` (probe + respawn actions) — so if it does die, you can read the last event to see why.
+
+Run the watchdog with `pythonw` (windowless) and, if you auto-start on login, make the watchdog your login entry (it boots the daemon on first run):
+
+```bash
+pythonw privacy_shield_watcher.py
+```
 
 ## Auto-start on login
 

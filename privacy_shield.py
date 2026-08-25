@@ -37,6 +37,8 @@ from ctypes import wintypes
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(APP_DIR, "config.json")
 STATE_PATH = os.path.join(APP_DIR, "temp_consumed.flag")   # 一次性临时解锁已消耗标记
+LOG_PATH = os.path.join(APP_DIR, "runtime.log")             # 调试溯源日志（守望进程也复用它追溯掉线）
+PID_PATH = os.path.join(APP_DIR, "privacy_shield.pid")      # 守护进程 pid（守望进程靠它定位监听副本）
 
 user32 = ctypes.windll.user32
 gdi32 = ctypes.windll.gdi32
@@ -120,6 +122,56 @@ kernel32.GetTickCount64.restype = ctypes.c_ulonglong
 def monitor_off():
     HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, OFF = 0xFFFF, 0x0112, 0xF170, 2
     user32.SendMessageW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER, OFF)
+
+
+# ---- 溯源工具（日志 + pid，供守望进程与人工排障） -----------------------
+def log(msg):
+    """追加一行带时间戳的日志；防窥屏被异常杀掉前通常会留下最后一条事件。"""
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except Exception:
+        pass
+
+
+def write_pid():
+    try:
+        with open(PID_PATH, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+    except Exception:
+        pass
+
+
+def _pid_alive(pid):
+    """纯 ctypes 判定进程是否仍在运行，避免依赖 psutil。STILL_ACTIVE=259。"""
+    try:
+        K32 = ctypes.windll.kernel32
+        h = K32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        try:
+            code = ctypes.c_ulong()
+            ok = K32.GetExitCodeProcess(h, ctypes.byref(code))
+            return bool(ok and code.value == 259)
+        finally:
+            K32.CloseHandle(h)
+    except Exception:
+        return False
+
+
+def claim_single_instance():
+    """守护启动写 pid；若已有存活守护实例则早退，避免与守望进程拉起的副本重复多开。"""
+    if os.path.exists(PID_PATH):
+        try:
+            old = int(open(PID_PATH, encoding="utf-8").read().strip())
+            if old != os.getpid() and _pid_alive(old):
+                log("已有存活实例 pid=%d，本次退出（单实例）" % old)
+                return False
+        except Exception:
+            pass
+    write_pid()
+    log("守护启动 pid=%d" % os.getpid())
+    return True
 
 
 # ---- 配置 ----------------------------------------------------------------
@@ -328,6 +380,7 @@ def _restore_arrow_cursor():
 
 def _show_shield(hwnd):
     S.locked = True
+    log("进入防窥（屏幕已盖灰）")
     S.kbuf = ""            # 备用；临时口令已改长按，不再用
     S.space_down = False   # 重新锁定复位长按状态
     S.space_down_at = 0.0
@@ -342,6 +395,7 @@ def _unlock(hwnd, temp=False):
     """解除灰屏。temp=True 表示临时解锁（30 分钟后自动重锁，且仅能用一次）。"""
     S.locked = False
     S.last_unlock = time.time()
+    log("解除防窥（%s）" % ("临时解锁" if temp else "永久热键解锁"))
     S.temp_until = (time.time() + CFG["temp_relock_minutes"] * 60) if temp else None
     if temp:
         mark_temp_consumed()   # 一次性临时解锁：用掉即关闭该通道
@@ -382,6 +436,7 @@ def _wnd_proc(hwnd, msg, wparam, lparam):
         if (not S.locked
                 and time.time() - S.last_unlock > 5
                 and get_idle_seconds() >= CFG["idle_minutes"] * 60):
+            log("空闲 %s 分钟触发自动锁定" % CFG["idle_minutes"])
             _start_lock()
         return 0
     if msg == WM_DISPLAYCHANGE:
@@ -439,16 +494,19 @@ def run(cfg, lock_now=False):
     ok = user32.RegisterHotKey(hwnd, HOTKEY_ID, MOD_CONTROL | MOD_ALT, VK_S)
     if not ok:
         # 热键被占用时并不致命（灰屏仍可锁定，只是无法热键解锁）
+        log("警告：全局热键 %s 注册失败，本机无法用热键解锁" % HOTKEY_LABEL)
         print(f"警告：全局热键 {HOTKEY_LABEL} 注册失败，本机无法用热键解锁")
 
     user32.SetTimer(hwnd, TIMER_ID, 1000, None)
     if lock_now or cfg.get("lock_on_startup", False):
+        log("启动即锁（lock_on_startup=true）")
         _start_lock()   # 守护启动立即锁一次（不等空闲）
 
     msg = MSG()
     while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) != 0:
         user32.TranslateMessage(ctypes.byref(msg))
         user32.DispatchMessageW(ctypes.byref(msg))
+    log("守护退出（消息循环结束）")
     return "已退出"
 
 
@@ -480,6 +538,8 @@ def main():
         print(f"已锁定灰屏。按 {HOTKEY_LABEL} 解除；Ctrl+C 退出。")
         run(cfg, lock_now=True)
     else:
+        if not claim_single_instance():
+            sys.exit(0)   # 已有存活守护实例，不重复多开
         print(f"防窥守护启动：空闲 {cfg['idle_minutes']} 分钟自动进入；"
               f"按 {HOTKEY_LABEL} 解除；Ctrl+C 退出。")
         run(cfg, lock_now=False)

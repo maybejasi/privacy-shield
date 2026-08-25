@@ -2,3 +2,8 @@ __pycache__/
 *.pyc
 config.json
 config.local.json
+
+# runtime artifacts
+*.log
+privacy_shield.pid
+temp_consumed.flag

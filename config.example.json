@@ -1,9 +1,0 @@
-{
-  "idle_minutes": 3,
-  "auto_monitor_off": false,
-  "grey_color": "#3d3d3d",
-  "unlock_hotkey": "Ctrl+Alt+S",
-  "lock_on_startup": true,
-  "temp_hold_seconds": 2,
-  "temp_relock_minutes": 30
-}
